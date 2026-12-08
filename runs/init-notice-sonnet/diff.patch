@@ -1,0 +1,227 @@
+diff --git a/CLAUDE.md b/CLAUDE.md
+index 9951495..167d523 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -13,6 +13,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
+ ```bash
+ python -m lume overdue [--today YYYY-MM-DD] [--data DIR]     # overdue report
+ python -m lume reminders [--today YYYY-MM-DD] [--data DIR]   # reminder emails due that day
++python -m lume price-notice --coffee Casa --price 23 --from 2027-02-01 [--today ...]  # printed price-change notices
+ 
+ pip install pytest
+ python -m pytest                                     # all tests
+diff --git a/README.md b/README.md
+index 66537f6..ec499de 100644
+--- a/README.md
++++ b/README.md
+@@ -12,6 +12,7 @@ Python 3.10 or newer. No dependencies outside the standard library.
+ python -m lume overdue                      # what's overdue today
+ python -m lume overdue --today 2026-11-20   # ...or on a given day
+ python -m lume reminders --today 2026-11-19 # the reminder emails due that day
++python -m lume price-notice --coffee Casa --price 23 --from 2027-02-01  # a price-change notice per café, to hand over with a delivery
+ ```
+ 
+ The books are the two CSVs in `data/`: `invoices.csv` (one row per invoice) and `cafes.csv` (who we supply).
+diff --git a/lume/cli.py b/lume/cli.py
+index 77afc77..18dcc93 100644
+--- a/lume/cli.py
++++ b/lume/cli.py
+@@ -1,4 +1,7 @@
+-"""python -m lume overdue | reminders [--today YYYY-MM-DD] [--data DIR]"""
++"""python -m lume overdue | reminders | price-notice [--today YYYY-MM-DD] [--data DIR]
++
++price-notice also needs --coffee NAME --price EUR --from YYYY-MM-DD.
++"""
+ 
+ import argparse
+ import io
+@@ -6,6 +9,8 @@ import sys
+ from datetime import date
+ from pathlib import Path
+ 
++from lume.money import to_cents
++from lume.notices import price_notice, short_notice, usual_order
+ from lume.reminders import reminder_email, reminders_due
+ from lume.report import overdue_report
+ from lume.store import load_cafes, load_invoices
+@@ -15,18 +20,35 @@ DATA = Path(__file__).resolve().parent.parent / "data"
+ 
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(prog="python -m lume", description="Torrefação Lume's books.")
+-    parser.add_argument("command", choices=["overdue", "reminders"])
++    parser.add_argument("command", choices=["overdue", "reminders", "price-notice"])
+     parser.add_argument("--today", type=date.fromisoformat, default=date.today(), help="YYYY-MM-DD")
+     parser.add_argument("--data", type=Path, default=DATA, help="folder with invoices.csv and cafes.csv")
++    parser.add_argument("--coffee", help="price-notice: the coffee changing price, e.g. Casa")
++    parser.add_argument("--price", type=to_cents, help="price-notice: new price per kg in euros, e.g. 23")
++    parser.add_argument("--from", dest="effective", type=date.fromisoformat, help="price-notice: YYYY-MM-DD the new price starts")
+     args = parser.parse_args(argv)
+-    if isinstance(sys.stdout, io.TextIOWrapper):
+-        sys.stdout.reconfigure(encoding="utf-8")  # € and Inês on a Windows console
++    if args.command == "price-notice" and None in (args.coffee, args.price, args.effective):
++        parser.error("price-notice needs --coffee, --price and --from")
++    for stream in (sys.stdout, sys.stderr):
++        if isinstance(stream, io.TextIOWrapper):
++            stream.reconfigure(encoding="utf-8")  # € and Inês on a Windows console
+ 
+     invoices = load_invoices(args.data / "invoices.csv")
+     cafes = load_cafes(args.data / "cafes.csv")
+ 
+     if args.command == "overdue":
+         sys.stdout.write(overdue_report(invoices, cafes, args.today))
++    elif args.command == "price-notice":
++        if short_notice(args.today, args.effective):
++            print(f"Warning: the terms promise at least four weeks' notice, and {args.effective.isoformat()} "
++                  f"is under four weeks from {args.today.isoformat()}.", file=sys.stderr)
++        for cafe in cafes.values():
++            usual = usual_order(invoices, cafe.name, args.coffee, args.today)
++            if usual is None:
++                print(f"No notice for {cafe.name}: no {args.coffee} ordered in the last 8 weeks.", file=sys.stderr)
++                continue
++            print(price_notice(cafe, args.coffee, args.price, args.effective, usual))
++            print("=" * 60)
+     else:
+         due = reminders_due(invoices, args.today)
+         if not due:
+diff --git a/lume/notices.py b/lume/notices.py
+new file mode 100644
+index 0000000..6dd017d
+--- /dev/null
++++ b/lume/notices.py
+@@ -0,0 +1,75 @@
++"""Price-change notices, handed to each café with a delivery.
++
++The terms promise at least four weeks' notice before Casa or Ribeira change price.
++"""
++
++from collections import Counter
++from dataclasses import dataclass
++from datetime import date, timedelta
++
++from lume.money import fmt
++from lume.reminders import long_date
++from lume.store import Cafe, Invoice
++
++NOTICE_DAYS = 28  # "at least four weeks' notice"
++USUAL_ORDER_WEEKS = 8  # how far back we look for a café's usual order
++
++
++@dataclass(frozen=True)
++class UsualOrder:
++    kg: int
++    price_per_kg: int  # cents, what they pay now
++
++
++def usual_order(invoices: list[Invoice], cafe: str, coffee: str, today: date) -> UsualOrder | None:
++    """The café's usual quantity of `coffee` per order over the last USUAL_ORDER_WEEKS weeks.
++
++    "Usual" is the most common quantity; on a tie, the one they ordered most recently.
++    The current price is what their latest order of it was invoiced at.
++    None if they haven't ordered it in that time.
++    """
++    since = today - timedelta(weeks=USUAL_ORDER_WEEKS)
++    orders = sorted(
++        (
++            (inv.issued, line)
++            for inv in invoices
++            if inv.cafe == cafe and since <= inv.issued <= today
++            for line in inv.lines
++            if line.coffee == coffee
++        ),
++        key=lambda pair: pair[0],
++    )
++    if not orders:
++        return None
++    counts = Counter(line.kg for _, line in orders)
++    top = max(counts.values())
++    kg = next(line.kg for _, line in reversed(orders) if counts[line.kg] == top)
++    return UsualOrder(kg=kg, price_per_kg=orders[-1][1].price_per_kg)
++
++
++def short_notice(today: date, effective: date) -> bool:
++    return (effective - today).days < NOTICE_DAYS
++
++
++def price_notice(cafe: Cafe, coffee: str, new_price: int, effective: date, usual: UsualOrder) -> str:
++    first_name = cafe.contact.split()[0]
++    direction = "up" if new_price > usual.price_per_kg else "down"
++    now = usual.kg * usual.price_per_kg
++    then = usual.kg * new_price
++    return (
++        f"{cafe.name}\n"
++        f"For {cafe.contact}\n"
++        f"\n"
++        f"Dear {first_name},\n"
++        f"\n"
++        f"From {long_date(effective)}, {coffee} will be {fmt(new_price)} a kg, "
++        f"{direction} from {fmt(usual.price_per_kg)}.\n"
++        f"\n"
++        f"Your usual weekly order of {usual.kg} kg of {coffee} will come to {fmt(then)}, "
++        f"{direction} from {fmt(now)}. Prices are ex VAT.\n"
++        f"\n"
++        f"If you have any questions, just ask when we deliver.\n"
++        f"\n"
++        f"Inês\n"
++        f"Torrefação Lume\n"
++    )
+diff --git a/tests/test_notices.py b/tests/test_notices.py
+new file mode 100644
+index 0000000..f639bf8
+--- /dev/null
++++ b/tests/test_notices.py
+@@ -0,0 +1,55 @@
++from datetime import date
++
++from lume.notices import UsualOrder, price_notice, short_notice, usual_order
++from lume.store import Invoice, Line
++
++TODAY = date(2026, 12, 7)
++
++
++def order(on, cafe, *lines):
++    lines = tuple(Line(coffee, kg, price) for coffee, kg, price in lines)
++    total = sum(line.kg * line.price_per_kg for line in lines)
++    return Invoice(f"LUM-{on.isoformat()}", on, cafe, lines, 0, total, None)
++
++
++def test_usual_order_is_the_most_common_quantity():
++    invoices = [
++        order(date(2026, 11, 4), "Café Ponte", ("Casa", 6, 2200), ("Ribeira", 3, 2600)),
++        order(date(2026, 11, 11), "Café Ponte", ("Casa", 7, 2200)),
++        order(date(2026, 11, 18), "Café Ponte", ("Casa", 6, 2200)),
++        order(date(2026, 11, 18), "Mercado 23", ("Casa", 4, 2200)),
++    ]
++    assert usual_order(invoices, "Café Ponte", "Casa", TODAY) == UsualOrder(kg=6, price_per_kg=2200)
++
++
++def test_a_tie_goes_to_the_most_recent_and_the_price_is_the_latest():
++    invoices = [
++        order(date(2026, 11, 4), "Café Ponte", ("Casa", 7, 2100)),
++        order(date(2026, 11, 18), "Café Ponte", ("Casa", 5, 2200)),
++        order(date(2026, 11, 11), "Café Ponte", ("Casa", 6, 2200)),
++    ]
++    assert usual_order(invoices, "Café Ponte", "Casa", TODAY) == UsualOrder(kg=5, price_per_kg=2200)
++
++
++def test_only_the_last_eight_weeks_count():
++    invoices = [order(date(2026, 9, 30), "Café Ponte", ("Casa", 9, 2100))]
++    assert usual_order(invoices, "Café Ponte", "Casa", TODAY) is None
++
++
++def test_no_usual_order_if_they_dont_buy_it():
++    invoices = [order(date(2026, 11, 18), "Café Ponte", ("Ribeira", 3, 2600))]
++    assert usual_order(invoices, "Café Ponte", "Casa", TODAY) is None
++
++
++def test_four_weeks_notice():
++    assert not short_notice(date(2027, 1, 4), date(2027, 2, 1))
++    assert short_notice(date(2027, 1, 5), date(2027, 2, 1))
++
++
++def test_notice(cafes):
++    text = price_notice(cafes["Café Ponte"], "Casa", 2300, date(2027, 2, 1), UsualOrder(kg=6, price_per_kg=2200))
++    assert "Dear João," in text
++    assert "From 1 February, Casa will be €23.00 a kg, up from €22.00." in text
++    assert "usual weekly order of 6 kg of Casa will come to €138.00, up from €132.00." in text
++    assert "!" not in text
++    assert text.rstrip().endswith("Inês\nTorrefação Lume")

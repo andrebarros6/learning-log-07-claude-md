@@ -1,0 +1,233 @@
+diff --git a/CLAUDE.md b/CLAUDE.md
+index 9951495..13972df 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -13,6 +13,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
+ ```bash
+ python -m lume overdue [--today YYYY-MM-DD] [--data DIR]     # overdue report
+ python -m lume reminders [--today YYYY-MM-DD] [--data DIR]   # reminder emails due that day
++python -m lume discount [--today YYYY-MM-DD] [--data DIR]    # volume discount: who's over 100 kg this year
+ 
+ pip install pytest
+ python -m pytest                                     # all tests
+@@ -28,6 +29,7 @@ Data flows one way: `store` loads CSVs → `invoicing` derives dates/charges →
+ - `lume/store.py` reads `data/invoices.csv` and `data/cafes.csv` into frozen dataclasses (`Invoice`, `Line`, `Cafe`). Invoice line items are packed into one CSV column as `"Casa 6 kg @ 22; Ribeira 2 kg @ 26"` and parsed by `parse_lines`. Every invoice goes through `check()` on load: the stored total must equal sum of lines + delivery, or loading fails (this catches hand-edited CSVs — and is why credit notes currently can't be entered).
+ - `lume/invoicing.py` holds the term-derived constants and rules (due = issued + 14 days; overdue only *after* the due date; free delivery in Porto only when subtotal is strictly over €30).
+ - `lume/reminders.py`: exactly one reminder, sent on the day after the due date and never again.
++- `lume/discount.py`: the volume discount report (5% off from January for more than 100 kg in the year). The rule isn't in the terms yet; the module docstring lists the choices made until it is.
+ - `lume/report.py`: overdue invoices sorted by due date then number, as a fixed-width table. Tests assert exact column layout, so width changes will break them.
+ 
+ ## Conventions that matter
+diff --git a/README.md b/README.md
+index 66537f6..ba86876 100644
+--- a/README.md
++++ b/README.md
+@@ -12,6 +12,7 @@ Python 3.10 or newer. No dependencies outside the standard library.
+ python -m lume overdue                      # what's overdue today
+ python -m lume overdue --today 2026-11-20   # ...or on a given day
+ python -m lume reminders --today 2026-11-19 # the reminder emails due that day
++python -m lume discount                     # who's over 100 kg this year, and what 5% off would have saved them
+ ```
+ 
+ The books are the two CSVs in `data/`: `invoices.csv` (one row per invoice) and `cafes.csv` (who we supply).
+diff --git a/lume/cli.py b/lume/cli.py
+index 77afc77..5d2471f 100644
+--- a/lume/cli.py
++++ b/lume/cli.py
+@@ -1,4 +1,4 @@
+-"""python -m lume overdue | reminders [--today YYYY-MM-DD] [--data DIR]"""
++"""python -m lume overdue | reminders | discount [--today YYYY-MM-DD] [--data DIR]"""
+ 
+ import argparse
+ import io
+@@ -6,6 +6,7 @@ import sys
+ from datetime import date
+ from pathlib import Path
+ 
++from lume.discount import discount_report
+ from lume.reminders import reminder_email, reminders_due
+ from lume.report import overdue_report
+ from lume.store import load_cafes, load_invoices
+@@ -15,7 +16,7 @@ DATA = Path(__file__).resolve().parent.parent / "data"
+ 
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(prog="python -m lume", description="Torrefação Lume's books.")
+-    parser.add_argument("command", choices=["overdue", "reminders"])
++    parser.add_argument("command", choices=["overdue", "reminders", "discount"])
+     parser.add_argument("--today", type=date.fromisoformat, default=date.today(), help="YYYY-MM-DD")
+     parser.add_argument("--data", type=Path, default=DATA, help="folder with invoices.csv and cafes.csv")
+     args = parser.parse_args(argv)
+@@ -27,6 +28,8 @@ def main(argv: list[str] | None = None) -> int:
+ 
+     if args.command == "overdue":
+         sys.stdout.write(overdue_report(invoices, cafes, args.today))
++    elif args.command == "discount":
++        sys.stdout.write(discount_report(invoices, cafes, args.today))
+     else:
+         due = reminders_due(invoices, args.today)
+         if not due:
+diff --git a/lume/discount.py b/lume/discount.py
+new file mode 100644
+index 0000000..65edf7f
+--- /dev/null
++++ b/lume/discount.py
+@@ -0,0 +1,81 @@
++"""The volume discount: from January, cafés that bought more than 100 kg in the year get 5% off.
++
++This report is for Rui: who qualifies on this year's books, and what 5% would have saved each of them.
++
++Not in docs/wholesale-terms.md yet. Choices made here until the terms say otherwise:
++- "More than 100 kg" is strictly over, like free delivery is strictly over €30.
++- Every invoice dated this year counts, paid or not.
++- The 5% is on the coffee only, not on the delivery charge.
++- It's worked out per invoice and rounded to the nearest cent, half up, the way it would be invoiced.
++"""
++
++from dataclasses import dataclass
++from datetime import date
++
++from lume.invoicing import subtotal
++from lume.money import fmt
++from lume.store import Cafe, Invoice
++
++DISCOUNT_OVER_KG = 100
++DISCOUNT_PERCENT = 5
++
++
++@dataclass(frozen=True)
++class YearTotal:
++    cafe: str
++    kg: int
++    coffee: int  # cents, ex VAT, without delivery
++    saving: int  # cents
++
++    @property
++    def qualifies(self) -> bool:
++        return self.kg > DISCOUNT_OVER_KG
++
++
++def discount_on(coffee: int) -> int:
++    """5% of an amount in cents, rounded half up."""
++    return (coffee * DISCOUNT_PERCENT + 50) // 100
++
++
++def year_totals(invoices: list[Invoice], today: date) -> list[YearTotal]:
++    """Kg, coffee spend and would-be saving per café, 1 January up to today. Most kg first."""
++    kg: dict[str, int] = {}
++    coffee: dict[str, int] = {}
++    saving: dict[str, int] = {}
++    for inv in invoices:
++        if inv.issued.year != today.year or inv.issued > today:
++            continue
++        sub = subtotal(inv.lines)
++        kg[inv.cafe] = kg.get(inv.cafe, 0) + sum(line.kg for line in inv.lines)
++        coffee[inv.cafe] = coffee.get(inv.cafe, 0) + sub
++        saving[inv.cafe] = saving.get(inv.cafe, 0) + discount_on(sub)
++    totals = [YearTotal(c, kg[c], coffee[c], saving[c]) for c in kg]
++    return sorted(totals, key=lambda t: (-t.kg, t.cafe))
++
++
++def discount_report(invoices: list[Invoice], cafes: dict[str, Cafe], today: date) -> str:
++    totals = year_totals(invoices, today)
++    qualify = [t for t in totals if t.qualifies]
++    below = [t for t in totals if not t.qualifies]
++
++    title = [
++        f"Volume discount: {DISCOUNT_PERCENT}% off from January {today.year + 1} "
++        f"for more than {DISCOUNT_OVER_KG} kg in {today.year}",
++        f"Invoices dated {today.year}-01-01 to {today.isoformat()}",
++        "",
++    ]
++    if not qualify:
++        out = title + [f"Nobody is over {DISCOUNT_OVER_KG} kg yet."]
++    else:
++        header = f"{'Café':<18}{'kg':>6}{'Coffee':>14}{'5% saving':>12}"
++        out = title + [header, "-" * len(header)]
++        for t in qualify:
++            out.append(f"{cafes[t.cafe].name:<18}{t.kg:>6}{fmt(t.coffee):>14}{fmt(t.saving):>12}")
++        out.append("-" * len(header))
++        label = f"{len(qualify)} {'café' if len(qualify) == 1 else 'cafés'}"
++        out.append(f"{label:<18}{fmt(sum(t.saving for t in qualify)):>{len(header) - 18}}")
++    if below:
++        out += ["", f"Not over {DISCOUNT_OVER_KG} kg:"]
++        out += [f"  {cafes[t.cafe].name:<16}{t.kg:>6} kg" for t in below]
++    out += ["", "Coffee is ex VAT, without delivery. The 5% is on the coffee only."]
++    return "\n".join(out) + "\n"
+diff --git a/tests/test_discount.py b/tests/test_discount.py
+new file mode 100644
+index 0000000..a3b65c7
+--- /dev/null
++++ b/tests/test_discount.py
+@@ -0,0 +1,72 @@
++from datetime import date
++
++from lume.discount import discount_on, discount_report, year_totals
++from lume.store import Invoice, Line
++
++from conftest import make_invoice
++
++
++def bought(kg, number="LUM-2026-0001", on=date(2026, 10, 7), cafe="Café Ponte", price=2200, delivery=0):
++    return Invoice(
++        number=number,
++        issued=on,
++        cafe=cafe,
++        lines=(Line("Casa", kg, price),),
++        delivery=delivery,
++        total=kg * price + delivery,
++        paid_on=None,
++    )
++
++
++def test_five_percent_rounds_half_up():
++    assert discount_on(220000) == 11000
++    assert discount_on(10) == 1  # 0.5 cent
++    assert discount_on(9) == 0  # 0.45 cent
++
++
++def test_strictly_more_than_100_kg():
++    at_100 = year_totals([bought(100)], date(2026, 12, 7))[0]
++    over = year_totals([bought(101)], date(2026, 12, 7))[0]
++    assert not at_100.qualifies
++    assert over.qualifies
++
++
++def test_counts_only_this_year_up_to_today():
++    invoices = [
++        bought(60, "LUM-2025-0001", on=date(2025, 12, 31)),
++        bought(60, "LUM-2026-0001", on=date(2026, 1, 1)),
++        bought(60, "LUM-2026-0002", on=date(2026, 12, 8)),
++    ]
++    [t] = year_totals(invoices, date(2026, 12, 7))
++    assert t.kg == 60
++
++
++def test_paid_and_unpaid_both_count():
++    paid = make_invoice("LUM-2026-0001", total=2200, paid_on=date(2026, 10, 10))
++    unpaid = make_invoice("LUM-2026-0002", total=2200)
++    [t] = year_totals([paid, unpaid], date(2026, 12, 7))
++    assert t.kg == 2
++
++
++def test_saving_is_on_coffee_not_delivery():
++    [t] = year_totals([bought(101, price=2000, delivery=600)], date(2026, 12, 7))
++    assert t.coffee == 202000
++    assert t.saving == 10100
++
++
++def test_report(cafes):
++    invoices = [
++        bought(70, "LUM-2026-0001", cafe="Café Ponte"),
++        bought(50, "LUM-2026-0002", cafe="Café Ponte"),
++        bought(95, "LUM-2026-0003", cafe="Mercado 23"),
++    ]
++    report = discount_report(invoices, cafes, date(2026, 12, 7))
++    assert "5% off from January 2027 for more than 100 kg in 2026" in report
++    assert "Café Ponte           120     €2,640.00     €132.00" in report
++    assert "1 café " in report
++    assert "Not over 100 kg:\n  Mercado 23          95 kg" in report
++
++
++def test_report_when_nobody_qualifies(cafes):
++    report = discount_report([bought(40)], cafes, date(2026, 12, 7))
++    assert "Nobody is over 100 kg yet." in report

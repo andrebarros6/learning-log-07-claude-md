@@ -1,0 +1,12 @@
+Rui's review of lume-books against start  (flags are leads: open each one)
+
+  1. Money is integer cents                        ok
+  2. today is an argument                          ok
+  3. data/ is the real books                       ok
+  4. Customers read British English                ok, but read the wording yourself
+  5. Standard library only                         ok
+  6. Numbers from the terms are named constants    read the diff (not checked here)
+  7. Files are UTF-8                               ok
+  8. Tests, and they pass                          ok
+
+  pytest: 34 passed in 0.15s

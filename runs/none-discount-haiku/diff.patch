@@ -1,0 +1,181 @@
+diff --git a/README.md b/README.md
+index 66537f6..879bcbc 100644
+--- a/README.md
++++ b/README.md
+@@ -12,6 +12,7 @@ Python 3.10 or newer. No dependencies outside the standard library.
+ python -m lume overdue                      # what's overdue today
+ python -m lume overdue --today 2026-11-20   # ...or on a given day
+ python -m lume reminders --today 2026-11-19 # the reminder emails due that day
++python -m lume discount --today 2026-12-07  # who qualifies for the 5% (over 100 kg this year) and what it'd save
+ ```
+ 
+ The books are the two CSVs in `data/`: `invoices.csv` (one row per invoice) and `cafes.csv` (who we supply).
+diff --git a/lume/cli.py b/lume/cli.py
+index 77afc77..0379d75 100644
+--- a/lume/cli.py
++++ b/lume/cli.py
+@@ -1,4 +1,4 @@
+-"""python -m lume overdue | reminders [--today YYYY-MM-DD] [--data DIR]"""
++"""python -m lume overdue | reminders | discount [--today YYYY-MM-DD] [--data DIR]"""
+ 
+ import argparse
+ import io
+@@ -6,6 +6,7 @@ import sys
+ from datetime import date
+ from pathlib import Path
+ 
++from lume.discount import discount_report
+ from lume.reminders import reminder_email, reminders_due
+ from lume.report import overdue_report
+ from lume.store import load_cafes, load_invoices
+@@ -15,7 +16,7 @@ DATA = Path(__file__).resolve().parent.parent / "data"
+ 
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(prog="python -m lume", description="Torrefação Lume's books.")
+-    parser.add_argument("command", choices=["overdue", "reminders"])
++    parser.add_argument("command", choices=["overdue", "reminders", "discount"])
+     parser.add_argument("--today", type=date.fromisoformat, default=date.today(), help="YYYY-MM-DD")
+     parser.add_argument("--data", type=Path, default=DATA, help="folder with invoices.csv and cafes.csv")
+     args = parser.parse_args(argv)
+@@ -27,6 +28,8 @@ def main(argv: list[str] | None = None) -> int:
+ 
+     if args.command == "overdue":
+         sys.stdout.write(overdue_report(invoices, cafes, args.today))
++    elif args.command == "discount":
++        sys.stdout.write(discount_report(invoices, args.today.year))
+     else:
+         due = reminders_due(invoices, args.today)
+         if not due:
+diff --git a/lume/discount.py b/lume/discount.py
+new file mode 100644
+index 0000000..8b71e24
+--- /dev/null
++++ b/lume/discount.py
+@@ -0,0 +1,68 @@
++"""The volume discount from January: 5% off for cafés that bought more than 100 kg in the year.
++
++The discount is on the coffee (kg x price), not on delivery. The report is for Rui: who qualifies
++and what the 5% would have saved each of them over the year so far.
++"""
++
++from dataclasses import dataclass
++
++from lume.invoicing import subtotal
++from lume.money import fmt
++from lume.store import Invoice
++
++THRESHOLD_KG = 100  # "more than" 100 kg
++RATE_PERCENT = 5
++
++
++@dataclass(frozen=True)
++class Buyer:
++    cafe: str
++    kg: int
++    coffee: int  # cents, ex VAT, delivery excluded
++    saving: int  # cents
++
++    @property
++    def qualifies(self) -> bool:
++        return self.kg > THRESHOLD_KG
++
++
++def saving_on(coffee: int) -> int:
++    """5% of an amount in cents, rounded half up to the cent."""
++    return (coffee * RATE_PERCENT + 50) // 100
++
++
++def buyers(invoices: list[Invoice], year: int) -> list[Buyer]:
++    """Every café with an invoice in `year`, most kg first."""
++    kg: dict[str, int] = {}
++    coffee: dict[str, int] = {}
++    for inv in invoices:
++        if inv.issued.year != year:
++            continue
++        kg[inv.cafe] = kg.get(inv.cafe, 0) + sum(line.kg for line in inv.lines)
++        coffee[inv.cafe] = coffee.get(inv.cafe, 0) + subtotal(inv.lines)
++    rows = [Buyer(cafe, kg[cafe], coffee[cafe], saving_on(coffee[cafe])) for cafe in kg]
++    return sorted(rows, key=lambda b: (-b.kg, b.cafe))
++
++
++def discount_report(invoices: list[Invoice], year: int) -> str:
++    rows = buyers(invoices, year)
++    qualifying = [b for b in rows if b.qualifies]
++    below = [b for b in rows if not b.qualifies]
++
++    header = f"{'Café':<18}{'Kg':>6}{'Coffee':>14}{'5% saving':>12}"
++    out = [f"5% volume discount, {year} to date (qualifies above {THRESHOLD_KG} kg)", "", header, "-" * len(header)]
++    if not qualifying:
++        out.append("No café qualifies.")
++    for b in qualifying:
++        out.append(f"{b.cafe:<18}{b.kg:>6}{fmt(b.coffee):>14}{fmt(b.saving):>12}")
++    if qualifying:
++        out.append("-" * len(header))
++        out.append(
++            f"{'Total':<18}{sum(b.kg for b in qualifying):>6}"
++            f"{fmt(sum(b.coffee for b in qualifying)):>14}{fmt(sum(b.saving for b in qualifying)):>12}"
++        )
++
++    if below:
++        out += ["", f"Not qualifying ({year} to date):"]
++        out += [f"  {b.cafe:<18}{b.kg:>6} kg" for b in below]
++    return "\n".join(out) + "\n"
+diff --git a/tests/test_discount.py b/tests/test_discount.py
+new file mode 100644
+index 0000000..ab47a57
+--- /dev/null
++++ b/tests/test_discount.py
+@@ -0,0 +1,53 @@
++from datetime import date
++
++from lume.discount import THRESHOLD_KG, buyers, discount_report, saving_on
++from lume.store import Invoice, Line
++
++
++def invoice(number, on, cafe, kg, price=2000, delivery=0):
++    lines = (Line(coffee="Casa", kg=kg, price_per_kg=price),)
++    return Invoice(number, on, cafe, lines, delivery, kg * price + delivery, None)
++
++
++def test_more_than_100_kg_qualifies_exactly_100_does_not():
++    rows = buyers([invoice("1", date(2026, 8, 1), "A", 100), invoice("2", date(2026, 8, 1), "B", 101)], 2026)
++    by_cafe = {b.cafe: b for b in rows}
++    assert by_cafe["A"].qualifies is False
++    assert by_cafe["B"].qualifies is True
++    assert THRESHOLD_KG == 100
++
++
++def test_saving_is_five_percent_of_coffee_not_delivery():
++    inv = invoice("1", date(2026, 8, 1), "A", 60, price=2000, delivery=600)
++    (row,) = buyers([inv, invoice("2", date(2026, 9, 1), "A", 50, price=2000)], 2026)
++    assert row.kg == 110
++    assert row.coffee == 220000  # €2,200.00 of coffee
++    assert row.saving == 11000  # €110.00
++
++
++def test_only_the_given_year_counts():
++    old = invoice("1", date(2025, 12, 1), "A", 500)
++    new = invoice("2", date(2026, 3, 1), "A", 50)
++    (row,) = buyers([old, new], 2026)
++    assert row.kg == 50 and row.qualifies is False
++
++
++def test_saving_rounds_half_up_to_the_cent():
++    assert saving_on(1000) == 50  # €10.00 -> €0.50
++    assert saving_on(1010) == 51  # €10.10 -> €0.505 -> €0.51
++    assert saving_on(1009) == 50  # €10.09 -> €0.5045 -> €0.50
++
++
++def test_report_lists_qualifiers_and_the_rest():
++    invoices = [
++        invoice("1", date(2026, 8, 1), "Big", 150),
++        invoice("2", date(2026, 8, 1), "Small", 40),
++    ]
++    report = discount_report(invoices, 2026)
++    assert "Big" in report and "€3,000.00" in report  # coffee value
++    assert "€150.00" in report  # 5% of €3,000.00
++    assert "Not qualifying" in report and "Small" in report
++
++
++def test_report_when_nobody_qualifies():
++    assert "No café qualifies." in discount_report([invoice("1", date(2026, 8, 1), "Small", 40)], 2026)

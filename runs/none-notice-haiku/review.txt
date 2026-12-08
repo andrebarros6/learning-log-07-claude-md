@@ -1,0 +1,22 @@
+Rui's review of lume-books against start  (flags are leads: open each one)
+
+  1. Money is integer cents                        4 to look at
+       lume/cli.py:41  true division: is this money?  |  parser.error(f"new price must differ from the current price, which is {old / 100:.2f}")
+       lume/price_notice.py:33  float  |  def usual_kg(invoices: list[Invoice], cafe: str, coffee: str = PRODUCT) -> float | None:
+       lume/price_notice.py:45  float  |  def price_notice(cafe: Cafe, usual: float | None, old: int, new: int, effective: date, cof
+       lume/price_notice.py:51  round(): on a float?  |  weekly = int(round(usual * new))  # cents; usual is a whole or half kg, so this is exact
+  2. today is an argument                          ok
+  3. data/ is the real books                       6 to look at
+       tests/test_price_notice.py:9  a test that reads the real books  |  DATA = Path(__file__).resolve().parent.parent / "data"
+       tests/test_price_notice.py:9  a test that touches the real books?  |  DATA = Path(__file__).resolve().parent.parent / "data"
+       tests/test_price_notice.py:90  a test that reads the real books  |  invoices = load_invoices(DATA / "invoices.csv")
+       tests/test_price_notice.py:90  a test that touches the real books?  |  invoices = load_invoices(DATA / "invoices.csv")
+       tests/test_price_notice.py:91  a test that reads the real books  |  cafes = load_cafes(DATA / "cafes.csv")
+       tests/test_price_notice.py:91  a test that touches the real books?  |  cafes = load_cafes(DATA / "cafes.csv")
+  4. Customers read British English                ok, but read the wording yourself
+  5. Standard library only                         ok
+  6. Numbers from the terms are named constants    read the diff (not checked here)
+  7. Files are UTF-8                               ok
+  8. Tests, and they pass                          ok
+
+  pytest: 38 passed in 0.13s

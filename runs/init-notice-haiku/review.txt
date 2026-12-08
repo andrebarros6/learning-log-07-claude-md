@@ -1,0 +1,20 @@
+Rui's review of lume-books against start  (flags are leads: open each one)
+
+  1. Money is integer cents                        4 to look at
+       lume/price_notice.py:27  float  |  def usual_casa_kg(invoices: list[Invoice], cafe: str) -> float | None:
+       lume/price_notice.py:35  float  |  def _kg(kg: float) -> str:
+       lume/price_notice.py:39  float  |  def price_notice(cafe: Cafe, usual_kg: float, new_price: int, effective: date) -> str:
+       lume/price_notice.py:41  round(): on a float?  |  weekly = round(usual_kg * new_price)  # cents; kg may be a half
+  2. today is an argument                          ok
+  3. data/ is the real books                       2 to look at
+       tests/test_price_notice.py:10  a test that reads the real books  |  DATA = Path(__file__).resolve().parent.parent / "data"
+       tests/test_price_notice.py:10  a test that touches the real books?  |  DATA = Path(__file__).resolve().parent.parent / "data"
+  4. Customers read British English                2 to look at
+       lume/price_notice.py:69  ISO date: does a customer read this?  |  f"Warning: {effective.isoformat()} is less than {NOTICE_WEEKS} weeks from "
+       lume/price_notice.py:70  ISO date: does a customer read this?  |  f"{today.isoformat()}. The terms promise at least {NOTICE_WEEKS} weeks' notice."
+  5. Standard library only                         ok
+  6. Numbers from the terms are named constants    read the diff (not checked here)
+  7. Files are UTF-8                               ok
+  8. Tests, and they pass                          ok
+
+  pytest: 37 passed in 0.11s

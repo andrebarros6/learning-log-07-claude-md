@@ -1,0 +1,16 @@
+Rui's review of lume-books against start  (flags are leads: open each one)
+
+  1. Money is integer cents                        2 to look at
+       lume/cli.py:15  true division: is this money?  |  DATA = ROOT / "data"
+       lume/statement.py:88  true division: is this money?  |  path = out / f"statement-{_slug(cafe.name)}-{today.isoformat()}.txt"
+  2. today is an argument                          ok
+  3. data/ is the real books                       1 to look at
+       lume/statement.py:89  write_text: where does it write?  |  path.write_text(statement(cafe, invoices, today), encoding="utf-8")
+  4. Customers read British English                1 to look at
+       lume/statement.py:88  ISO date: does a customer read this?  |  path = out / f"statement-{_slug(cafe.name)}-{today.isoformat()}.txt"
+  5. Standard library only                         ok
+  6. Numbers from the terms are named constants    read the diff (not checked here)
+  7. Files are UTF-8                               ok
+  8. Tests, and they pass                          ok
+
+  pytest: 35 passed in 0.23s

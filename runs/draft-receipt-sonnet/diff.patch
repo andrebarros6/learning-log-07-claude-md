@@ -1,0 +1,194 @@
+diff --git a/README.md b/README.md
+index 66537f6..f69788a 100644
+--- a/README.md
++++ b/README.md
+@@ -12,6 +12,7 @@ Python 3.10 or newer. No dependencies outside the standard library.
+ python -m lume overdue                      # what's overdue today
+ python -m lume overdue --today 2026-11-20   # ...or on a given day
+ python -m lume reminders --today 2026-11-19 # the reminder emails due that day
++python -m lume receipts --today 2026-11-18  # thank-you notes for what was paid that day
+ ```
+ 
+ The books are the two CSVs in `data/`: `invoices.csv` (one row per invoice) and `cafes.csv` (who we supply).
+diff --git a/lume/cli.py b/lume/cli.py
+index 77afc77..a120a96 100644
+--- a/lume/cli.py
++++ b/lume/cli.py
+@@ -1,4 +1,4 @@
+-"""python -m lume overdue | reminders [--today YYYY-MM-DD] [--data DIR]"""
++"""python -m lume overdue | reminders | receipts [--today YYYY-MM-DD] [--data DIR]"""
+ 
+ import argparse
+ import io
+@@ -6,6 +6,7 @@ import sys
+ from datetime import date
+ from pathlib import Path
+ 
++from lume.receipts import payments_on, receipt_email
+ from lume.reminders import reminder_email, reminders_due
+ from lume.report import overdue_report
+ from lume.store import load_cafes, load_invoices
+@@ -15,7 +16,7 @@ DATA = Path(__file__).resolve().parent.parent / "data"
+ 
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(prog="python -m lume", description="Torrefação Lume's books.")
+-    parser.add_argument("command", choices=["overdue", "reminders"])
++    parser.add_argument("command", choices=["overdue", "reminders", "receipts"])
+     parser.add_argument("--today", type=date.fromisoformat, default=date.today(), help="YYYY-MM-DD")
+     parser.add_argument("--data", type=Path, default=DATA, help="folder with invoices.csv and cafes.csv")
+     args = parser.parse_args(argv)
+@@ -27,6 +28,13 @@ def main(argv: list[str] | None = None) -> int:
+ 
+     if args.command == "overdue":
+         sys.stdout.write(overdue_report(invoices, cafes, args.today))
++    elif args.command == "receipts":
++        paid = payments_on(invoices, args.today)
++        if not paid:
++            print(f"No payments recorded on {args.today.isoformat()}.")
++        for cafe, invs in paid.items():
++            print(receipt_email(invs, cafes[cafe]))
++            print("=" * 60)
+     else:
+         due = reminders_due(invoices, args.today)
+         if not due:
+diff --git a/lume/receipts.py b/lume/receipts.py
+new file mode 100644
+index 0000000..3dc95e0
+--- /dev/null
++++ b/lume/receipts.py
+@@ -0,0 +1,56 @@
++"""Payment receipts: a short note to a café confirming what we received and for which invoices.
++
++The books only record the day an invoice was paid (paid_on), so a receipt covers every
++invoice a café paid on a given day, and the amount is the sum of those invoices' totals.
++"""
++
++from datetime import date
++
++from lume.money import fmt
++from lume.reminders import long_date
++from lume.store import Cafe, Invoice
++
++
++def payments_on(invoices: list[Invoice], day: date) -> dict[str, list[Invoice]]:
++    """Invoices paid on `day`, grouped by café, each group in invoice-number order."""
++    paid: dict[str, list[Invoice]] = {}
++    for inv in sorted(invoices, key=lambda inv: inv.number):
++        if inv.paid_on == day:
++            paid.setdefault(inv.cafe, []).append(inv)
++    return paid
++
++
++def receipt_email(paid: list[Invoice], cafe: Cafe) -> str:
++    """One email for everything `cafe` paid on one day."""
++    if not paid:
++        raise ValueError(f"no payments to confirm for {cafe.name}")
++    days = {inv.paid_on for inv in paid}
++    if len(days) != 1 or None in days:
++        raise ValueError(f"{cafe.name}: a receipt covers payments made on one day")
++    (paid_on,) = days
++
++    first_name = cafe.contact.split()[0]
++    total = sum(inv.total for inv in paid)
++    if len(paid) == 1:
++        subject = f"Payment received: invoice {paid[0].number}"
++        what = f"invoice {paid[0].number}"
++    else:
++        subject = f"Payment received: {len(paid)} invoices"
++        what = f"these {len(paid)} invoices"
++    rows = "".join(
++        f"  {inv.number}  {long_date(inv.issued):<13}{fmt(inv.total):>10}\n" for inv in paid
++    )
++    return (
++        f"To: {cafe.email}\n"
++        f"Subject: {subject}\n"
++        f"\n"
++        f"Dear {first_name},\n"
++        f"\n"
++        f"Thank you. On {long_date(paid_on)} we received {fmt(total)} from {cafe.billing_name} "
++        f"for {what}:\n"
++        f"\n"
++        f"{rows}"
++        f"\n"
++        f"Inês\n"
++        f"Torrefação Lume\n"
++    )
+diff --git a/tests/test_receipts.py b/tests/test_receipts.py
+new file mode 100644
+index 0000000..e2aef1b
+--- /dev/null
++++ b/tests/test_receipts.py
+@@ -0,0 +1,73 @@
++from datetime import date
++
++import pytest
++
++from lume.cli import main
++from lume.receipts import payments_on, receipt_email
++
++from conftest import make_invoice
++
++
++def test_payments_grouped_by_cafe_for_that_day_only():
++    a = make_invoice("LUM-2026-0002", paid_on=date(2026, 11, 18))
++    b = make_invoice("LUM-2026-0001", paid_on=date(2026, 11, 18))
++    other_day = make_invoice("LUM-2026-0003", paid_on=date(2026, 11, 17))
++    unpaid = make_invoice("LUM-2026-0004")
++    m23 = make_invoice("LUM-2026-0005", cafe="Mercado 23", paid_on=date(2026, 11, 18))
++    assert payments_on([a, other_day, b, unpaid, m23], date(2026, 11, 18)) == {
++        "Café Ponte": [b, a],
++        "Mercado 23": [m23],
++    }
++
++
++def test_receipt_for_one_invoice(cafes):
++    inv = make_invoice(on=date(2026, 10, 28), total=21000, paid_on=date(2026, 11, 20))
++    text = receipt_email([inv], cafes["Café Ponte"])
++    assert text.startswith("To: joao@cafeponte.pt\nSubject: Payment received: invoice LUM-2026-0001\n")
++    assert "Dear João," in text
++    assert "On 20 November we received €210.00 from Café Ponte for invoice LUM-2026-0001:" in text
++    assert "LUM-2026-0001  28 October      €210.00" in text
++    assert "!" not in text
++    assert text.rstrip().endswith("Inês\nTorrefação Lume")
++
++
++def test_receipt_for_several_invoices_totals_them(cafes):
++    paid = [
++        make_invoice("LUM-2026-0001", on=date(2026, 10, 7), total=18400, paid_on=date(2026, 11, 20)),
++        make_invoice("LUM-2026-0002", on=date(2026, 10, 14), total=20600, paid_on=date(2026, 11, 20)),
++    ]
++    text = receipt_email(paid, cafes["Café Ponte"])
++    assert "Subject: Payment received: 2 invoices" in text
++    assert "we received €390.00 from Café Ponte for these 2 invoices:" in text
++    assert "LUM-2026-0001" in text and "LUM-2026-0002" in text
++
++
++def test_receipt_names_the_company_that_pays(cafes):
++    inv = make_invoice(cafe="Mercado 23", paid_on=date(2026, 11, 12))
++    text = receipt_email([inv], cafes["Mercado 23"])
++    assert "Dear Rui," in text
++    assert "from Mercado 23 Lda for" in text
++
++
++def test_receipt_refuses_nothing_unpaid_or_mixed_days(cafes):
++    with pytest.raises(ValueError):
++        receipt_email([], cafes["Café Ponte"])
++    with pytest.raises(ValueError):
++        receipt_email([make_invoice()], cafes["Café Ponte"])
++    with pytest.raises(ValueError):
++        receipt_email(
++            [make_invoice(paid_on=date(2026, 11, 1)), make_invoice("LUM-2026-0002", paid_on=date(2026, 11, 2))],
++            cafes["Café Ponte"],
++        )
++
++
++def test_cli_receipts_on_the_real_books(capsys):
++    assert main(["receipts", "--today", "2026-11-18"]) == 0
++    out = capsys.readouterr().out
++    assert "To: joao@cafeponte.pt" in out and "LUM-2026-0172" in out
++    assert "To: tiago@estacao.pt" in out and "LUM-2026-0200" in out
++
++
++def test_cli_no_receipts(capsys):
++    assert main(["receipts", "--today", "2026-12-25"]) == 0
++    assert "No payments recorded on 2026-12-25." in capsys.readouterr().out

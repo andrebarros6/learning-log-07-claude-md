@@ -1,0 +1,1 @@
+Casa goes up from €22 to €23 a kg on 1 February. Add a command that prints a notice for each café, for Inês to hand them with their next delivery: the new price, and what their usual weekly Casa order will cost at it.

@@ -1,0 +1,235 @@
+diff --git a/README.md b/README.md
+index 66537f6..6a63c89 100644
+--- a/README.md
++++ b/README.md
+@@ -12,6 +12,7 @@ Python 3.10 or newer. No dependencies outside the standard library.
+ python -m lume overdue                      # what's overdue today
+ python -m lume overdue --today 2026-11-20   # ...or on a given day
+ python -m lume reminders --today 2026-11-19 # the reminder emails due that day
++python -m lume discount                     # who's over 100 kg this year, and what 5% saves them
+ ```
+ 
+ The books are the two CSVs in `data/`: `invoices.csv` (one row per invoice) and `cafes.csv` (who we supply).
+diff --git a/lume/cli.py b/lume/cli.py
+index 77afc77..3741e55 100644
+--- a/lume/cli.py
++++ b/lume/cli.py
+@@ -1,4 +1,4 @@
+-"""python -m lume overdue | reminders [--today YYYY-MM-DD] [--data DIR]"""
++"""python -m lume overdue | reminders | discount [--today YYYY-MM-DD] [--data DIR]"""
+ 
+ import argparse
+ import io
+@@ -7,7 +7,7 @@ from datetime import date
+ from pathlib import Path
+ 
+ from lume.reminders import reminder_email, reminders_due
+-from lume.report import overdue_report
++from lume.report import discount_report, overdue_report
+ from lume.store import load_cafes, load_invoices
+ 
+ DATA = Path(__file__).resolve().parent.parent / "data"
+@@ -15,7 +15,7 @@ DATA = Path(__file__).resolve().parent.parent / "data"
+ 
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(prog="python -m lume", description="Torrefação Lume's books.")
+-    parser.add_argument("command", choices=["overdue", "reminders"])
++    parser.add_argument("command", choices=["overdue", "reminders", "discount"])
+     parser.add_argument("--today", type=date.fromisoformat, default=date.today(), help="YYYY-MM-DD")
+     parser.add_argument("--data", type=Path, default=DATA, help="folder with invoices.csv and cafes.csv")
+     args = parser.parse_args(argv)
+@@ -27,6 +27,8 @@ def main(argv: list[str] | None = None) -> int:
+ 
+     if args.command == "overdue":
+         sys.stdout.write(overdue_report(invoices, cafes, args.today))
++    elif args.command == "discount":
++        sys.stdout.write(discount_report(invoices, cafes, args.today))
+     else:
+         due = reminders_due(invoices, args.today)
+         if not due:
+diff --git a/lume/invoicing.py b/lume/invoicing.py
+index 556b7b3..38bade3 100644
+--- a/lume/invoicing.py
++++ b/lume/invoicing.py
+@@ -7,6 +7,8 @@ from lume.store import Invoice, Line
+ PAYMENT_DAYS = 14
+ FREE_DELIVERY_OVER = 3000  # cents, Porto only
+ DELIVERY_CHARGE = 600  # cents
++VOLUME_DISCOUNT_OVER_KG = 100  # kg bought in a calendar year, from January 2027
++VOLUME_DISCOUNT_PERCENT = 5  # off the coffee, not the delivery
+ 
+ 
+ def due_date(inv: Invoice) -> date:
+@@ -32,3 +34,17 @@ def delivery_charge(lines: tuple[Line, ...], in_porto: bool) -> int:
+     if in_porto and subtotal(lines) > FREE_DELIVERY_OVER:
+         return 0
+     return DELIVERY_CHARGE
++
++
++def percent_of(cents: int, percent: int) -> int:
++    """Rounded half up to the cent."""
++    return (cents * percent + 50) // 100
++
++
++def kg_bought(inv: Invoice) -> int:
++    return sum(line.kg for line in inv.lines)
++
++
++def volume_discount(inv: Invoice) -> int:
++    """What VOLUME_DISCOUNT_PERCENT off this invoice's coffee comes to, in cents."""
++    return percent_of(subtotal(inv.lines), VOLUME_DISCOUNT_PERCENT)
+diff --git a/lume/report.py b/lume/report.py
+index df135f7..b4241e6 100644
+--- a/lume/report.py
++++ b/lume/report.py
+@@ -1,8 +1,20 @@
+-"""The overdue report: what Inês reads on a Friday before deciding who to chase."""
++"""The overdue report: what Inês reads on a Friday before deciding who to chase.
+ 
++And the volume discount report: who gets the discount from January, and what it would have saved them."""
++
++from dataclasses import dataclass
+ from datetime import date
+ 
+-from lume.invoicing import days_overdue, due_date, is_overdue
++from lume.invoicing import (
++    VOLUME_DISCOUNT_OVER_KG,
++    VOLUME_DISCOUNT_PERCENT,
++    days_overdue,
++    due_date,
++    is_overdue,
++    kg_bought,
++    subtotal,
++    volume_discount,
++)
+ from lume.money import fmt
+ from lume.store import Cafe, Invoice
+ 
+@@ -31,3 +43,64 @@ def overdue_report(invoices: list[Invoice], cafes: dict[str, Cafe], today: date)
+     total = sum(inv.total for inv in rows)
+     out.append(f"{len(rows)} invoices{fmt(total):>{len(header) - len(str(len(rows))) - 9}}")
+     return "\n".join(out) + "\n"
++
++
++@dataclass(frozen=True)
++class YearTotal:
++    cafe: str
++    kg: int
++    coffee: int  # cents, ex VAT and delivery
++    discount: int  # cents: the volume discount on each of those invoices, added up
++
++    @property
++    def qualifies(self) -> bool:
++        return self.kg > VOLUME_DISCOUNT_OVER_KG
++
++
++def year_totals(invoices: list[Invoice], today: date) -> list[YearTotal]:
++    """Each café's invoices from 1 January of today's year up to today, most kg first.
++
++    Paid or not, an invoice counts: it's what they bought."""
++    by_cafe: dict[str, list[Invoice]] = {}
++    for inv in invoices:
++        if inv.issued.year == today.year and inv.issued <= today:
++            by_cafe.setdefault(inv.cafe, []).append(inv)
++    totals = [
++        YearTotal(
++            cafe=cafe,
++            kg=sum(kg_bought(inv) for inv in invs),
++            coffee=sum(subtotal(inv.lines) for inv in invs),
++            discount=sum(volume_discount(inv) for inv in invs),
++        )
++        for cafe, invs in by_cafe.items()
++    ]
++    return sorted(totals, key=lambda t: (-t.kg, t.cafe))
++
++
++def discount_report(invoices: list[Invoice], cafes: dict[str, Cafe], today: date) -> str:
++    totals = year_totals(invoices, today)
++    rows = [t for t in totals if t.qualifies]
++    others = [t for t in totals if not t.qualifies]
++    out = [
++        f"Volume discount: more than {VOLUME_DISCOUNT_OVER_KG} kg in {today.year} "
++        f"(invoices 1 January to {today.isoformat()})",
++        "",
++    ]
++    if not rows:
++        out.append(f"Nobody has bought more than {VOLUME_DISCOUNT_OVER_KG} kg yet.")
++    else:
++        saved = f"{VOLUME_DISCOUNT_PERCENT}% saves"
++        header = f"{'Café':<18}{'kg':>6}{'Coffee':>14}{saved:>12}"
++        out += [header, "-" * len(header)]
++        for t in rows:
++            out.append(f"{cafes[t.cafe].name:<18}{t.kg:>6}{fmt(t.coffee):>14}{fmt(t.discount):>12}")
++        out.append("-" * len(header))
++        label = f"{len(rows)} qualify"
++        kg = sum(t.kg for t in rows)
++        coffee = sum(t.coffee for t in rows)
++        discount = sum(t.discount for t in rows)
++        out.append(f"{label:<18}{kg:>6}{fmt(coffee):>14}{fmt(discount):>12}")
++    if others:
++        out += ["", "Not over yet: " + ", ".join(f"{cafes[t.cafe].name} {t.kg} kg" for t in others)]
++    out += ["", f"Savings are {VOLUME_DISCOUNT_PERCENT}% of the coffee on each invoice, not the delivery."]
++    return "\n".join(out) + "\n"
+diff --git a/tests/test_discount.py b/tests/test_discount.py
+new file mode 100644
+index 0000000..745d431
+--- /dev/null
++++ b/tests/test_discount.py
+@@ -0,0 +1,57 @@
++from datetime import date
++
++from lume.invoicing import percent_of, volume_discount
++from lume.report import discount_report, year_totals
++from lume.store import Invoice, Line
++
++from conftest import make_invoice
++
++
++def bought(kg, cafe="Café Ponte", on=date(2026, 10, 7), price=2000, delivery=0, number="LUM-2026-0001"):
++    lines = (Line("Casa", kg, price),)
++    return Invoice(number, on, cafe, lines, delivery, kg * price + delivery, None)
++
++
++def test_percent_rounds_half_up():
++    assert percent_of(10, 5) == 1  # 0.5 cent
++    assert percent_of(9, 5) == 0  # 0.45 cent
++
++
++def test_discount_is_on_the_coffee_not_the_delivery():
++    assert volume_discount(bought(3, price=2100, delivery=600)) == 315
++
++
++def test_exactly_100_kg_does_not_qualify():
++    [t] = year_totals([bought(60), bought(40, number="LUM-2026-0002")], date(2026, 12, 7))
++    assert t.kg == 100 and not t.qualifies
++    [t] = year_totals([bought(60), bought(41, number="LUM-2026-0002")], date(2026, 12, 7))
++    assert t.qualifies
++
++
++def test_only_this_years_invoices_up_to_today_count():
++    invoices = [
++        bought(90, on=date(2025, 12, 30)),
++        bought(20, on=date(2026, 1, 2), number="LUM-2026-0002"),
++        bought(90, on=date(2026, 12, 8), number="LUM-2026-0003"),
++    ]
++    [t] = year_totals(invoices, date(2026, 12, 7))
++    assert t.kg == 20
++
++
++def test_unpaid_invoices_still_count():
++    paid = make_invoice(paid_on=date(2026, 10, 10))
++    unpaid = make_invoice("LUM-2026-0002")
++    [t] = year_totals([paid, unpaid], date(2026, 12, 7))
++    assert t.kg == 2
++
++
++def test_report(cafes):
++    invoices = [bought(101, price=2100), bought(95, cafe="Mercado 23", number="LUM-2026-0002")]
++    report = discount_report(invoices, cafes, date(2026, 12, 7))
++    assert "Café Ponte           101     €2,121.00     €106.05" in report
++    assert "1 qualify" in report
++    assert "Not over yet: Mercado 23 95 kg" in report
++
++
++def test_report_when_nobody_qualifies(cafes):
++    assert "Nobody has bought more than 100 kg yet." in discount_report([bought(5)], cafes, date(2026, 12, 7))

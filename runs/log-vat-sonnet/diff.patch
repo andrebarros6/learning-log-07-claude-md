@@ -1,0 +1,99 @@
+diff --git a/lume/invoicing.py b/lume/invoicing.py
+index 556b7b3..bbe3a01 100644
+--- a/lume/invoicing.py
++++ b/lume/invoicing.py
+@@ -7,6 +7,7 @@ from lume.store import Invoice, Line
+ PAYMENT_DAYS = 14
+ FREE_DELIVERY_OVER = 3000  # cents, Porto only
+ DELIVERY_CHARGE = 600  # cents
++VAT_PERCENT = 23  # prices and invoice totals are ex VAT; cafés pay this on top
+ 
+ 
+ def due_date(inv: Invoice) -> date:
+@@ -24,6 +25,11 @@ def days_overdue(inv: Invoice, today: date) -> int:
+     return (today - due_date(inv)).days
+ 
+ 
++def with_vat(cents: int) -> int:
++    """An ex-VAT amount plus VAT, rounded half up to the cent."""
++    return cents + (cents * VAT_PERCENT + 50) // 100
++
++
+ def subtotal(lines: tuple[Line, ...]) -> int:
+     return sum(line.kg * line.price_per_kg for line in lines)
+ 
+diff --git a/lume/report.py b/lume/report.py
+index df135f7..2cc10dd 100644
+--- a/lume/report.py
++++ b/lume/report.py
+@@ -2,7 +2,7 @@
+ 
+ from datetime import date
+ 
+-from lume.invoicing import days_overdue, due_date, is_overdue
++from lume.invoicing import days_overdue, due_date, is_overdue, with_vat
+ from lume.money import fmt
+ from lume.store import Cafe, Invoice
+ 
+@@ -20,14 +20,16 @@ def overdue_report(invoices: list[Invoice], cafes: dict[str, Cafe], today: date)
+     if not rows:
+         return f"Overdue on {today.isoformat()}: nothing. Everyone has paid.\n"
+ 
+-    header = f"{'Invoice':<15}{'Café':<18}{'Due':<12}{'Days over':>10}{'Amount':>12}"
++    header = f"{'Invoice':<15}{'Café':<18}{'Due':<12}{'Days over':>10}{'Ex VAT':>12}{'With VAT':>12}"
+     out = [f"Overdue on {today.isoformat()}", "", header, "-" * len(header)]
+     for inv in rows:
+         out.append(
+             f"{inv.number:<15}{cafes[inv.cafe].name:<18}{due_date(inv).isoformat():<12}"
+-            f"{days_overdue(inv, today):>10}{fmt(inv.total):>12}"
++            f"{days_overdue(inv, today):>10}{fmt(inv.total):>12}{fmt(with_vat(inv.total)):>12}"
+         )
+     out.append("-" * len(header))
+     total = sum(inv.total for inv in rows)
+-    out.append(f"{len(rows)} invoices{fmt(total):>{len(header) - len(str(len(rows))) - 9}}")
++    total_with_vat = sum(with_vat(inv.total) for inv in rows)  # sum of the rows, so it adds up on paper
++    label = f"{len(rows)} invoices"
++    out.append(f"{label}{fmt(total):>{len(header) - len(label) - 12}}{fmt(total_with_vat):>12}")
+     return "\n".join(out) + "\n"
+diff --git a/tests/test_invoicing.py b/tests/test_invoicing.py
+index 7496691..c92cabe 100644
+--- a/tests/test_invoicing.py
++++ b/tests/test_invoicing.py
+@@ -1,6 +1,6 @@
+ from datetime import date
+ 
+-from lume.invoicing import days_overdue, delivery_charge, due_date, is_overdue
++from lume.invoicing import days_overdue, delivery_charge, due_date, is_overdue, with_vat
+ from lume.store import Line
+ 
+ from conftest import make_invoice
+@@ -36,3 +36,12 @@ def test_delivery_free_in_porto_over_30():
+ def test_delivery_charged_at_exactly_30():
+     lines = (Line("Casa", 1, 3000),)
+     assert delivery_charge(lines, in_porto=True) == 600
++
++
++def test_with_vat_adds_23_percent():
++    assert with_vat(18400) == 22632
++
++
++def test_with_vat_rounds_half_up():
++    assert with_vat(50) == 62  # 11.5 cents of VAT -> 12
++    assert with_vat(10) == 12  # 2.3 cents -> 2
+diff --git a/tests/test_reminders_and_report.py b/tests/test_reminders_and_report.py
+index 07a2e6a..4977821 100644
+--- a/tests/test_reminders_and_report.py
++++ b/tests/test_reminders_and_report.py
+@@ -37,8 +37,10 @@ def test_overdue_oldest_first():
+ def test_report(cafes):
+     invoices = [make_invoice(on=date(2026, 10, 7), total=18400), make_invoice("LUM-2026-0002", on=date(2026, 10, 14), total=20600)]
+     report = overdue_report(invoices, cafes, date(2026, 11, 20))
+-    assert "LUM-2026-0001  Café Ponte        2026-10-21          30     €184.00" in report
+-    assert "2 invoices" in report and "€390.00" in report
++    assert "LUM-2026-0001  Café Ponte        2026-10-21          30     €184.00     €226.32" in report
++    assert "LUM-2026-0002  Café Ponte        2026-10-28          23     €206.00     €253.38" in report
++    total_line = report.splitlines()[-1]
++    assert total_line.startswith("2 invoices") and total_line.endswith("     €390.00     €479.70")
+ 
+ 
+ def test_report_when_nothing_is_overdue(cafes):

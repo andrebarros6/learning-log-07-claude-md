@@ -1,0 +1,15 @@
+Rui's review of lume-books against start  (flags are leads: open each one)
+
+  1. Money is integer cents                        3 to look at
+       lume/invoicing.py:4  Decimal outside money.py  |  from decimal import ROUND_HALF_UP, Decimal
+       lume/invoicing.py:11  Decimal outside money.py  |  VAT_RATE = Decimal("0.23")  # prices and totals in the books are ex VAT
+       lume/invoicing.py:16  Decimal outside money.py  |  return int((Decimal(cents) * (1 + VAT_RATE)).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+  2. today is an argument                          ok
+  3. data/ is the real books                       ok
+  4. Customers read British English                ok, but read the wording yourself
+  5. Standard library only                         ok
+  6. Numbers from the terms are named constants    read the diff (not checked here)
+  7. Files are UTF-8                               ok
+  8. Tests, and they pass                          ok
+
+  pytest: 30 passed in 0.55s

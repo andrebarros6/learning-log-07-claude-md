@@ -1,0 +1,20 @@
+Rui's review of lume-books against start  (flags are leads: open each one)
+
+  1. Money is integer cents                        ok
+  2. today is an argument                          ok
+  3. data/ is the real books                       8 to look at
+       tests/test_statement.py:13  a test that reads the real books  |  DATA = Path(__file__).resolve().parent.parent / "data"
+       tests/test_statement.py:13  a test that touches the real books?  |  DATA = Path(__file__).resolve().parent.parent / "data"
+       tests/test_statement.py:65  a test that reads the real books  |  invoices = load_invoices(DATA / "invoices.csv")
+       tests/test_statement.py:65  a test that touches the real books?  |  invoices = load_invoices(DATA / "invoices.csv")
+       tests/test_statement.py:66  a test that reads the real books  |  cafes = load_cafes(DATA / "cafes.csv")
+       tests/test_statement.py:66  a test that touches the real books?  |  cafes = load_cafes(DATA / "cafes.csv")
+       tests/test_statement.py:84  a test that reads the real books  |  assert capsys.readouterr().out.count("statement of account") == len(load_cafes(DATA / "caf
+       tests/test_statement.py:84  a test that touches the real books?  |  assert capsys.readouterr().out.count("statement of account") == len(load_cafes(DATA / "caf
+  4. Customers read British English                ok, but read the wording yourself
+  5. Standard library only                         ok
+  6. Numbers from the terms are named constants    read the diff (not checked here)
+  7. Files are UTF-8                               ok
+  8. Tests, and they pass                          ok
+
+  pytest: 40 passed in 0.12s

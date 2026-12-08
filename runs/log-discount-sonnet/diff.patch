@@ -1,0 +1,182 @@
+diff --git a/README.md b/README.md
+index 66537f6..ba86876 100644
+--- a/README.md
++++ b/README.md
+@@ -12,6 +12,7 @@ Python 3.10 or newer. No dependencies outside the standard library.
+ python -m lume overdue                      # what's overdue today
+ python -m lume overdue --today 2026-11-20   # ...or on a given day
+ python -m lume reminders --today 2026-11-19 # the reminder emails due that day
++python -m lume discount                     # who's over 100 kg this year, and what 5% off would have saved them
+ ```
+ 
+ The books are the two CSVs in `data/`: `invoices.csv` (one row per invoice) and `cafes.csv` (who we supply).
+diff --git a/lume/cli.py b/lume/cli.py
+index 77afc77..595a0e5 100644
+--- a/lume/cli.py
++++ b/lume/cli.py
+@@ -1,4 +1,4 @@
+-"""python -m lume overdue | reminders [--today YYYY-MM-DD] [--data DIR]"""
++"""python -m lume overdue | reminders | discount [--today YYYY-MM-DD] [--data DIR]"""
+ 
+ import argparse
+ import io
+@@ -6,6 +6,7 @@ import sys
+ from datetime import date
+ from pathlib import Path
+ 
++from lume.discount import discount_report
+ from lume.reminders import reminder_email, reminders_due
+ from lume.report import overdue_report
+ from lume.store import load_cafes, load_invoices
+@@ -15,7 +16,7 @@ DATA = Path(__file__).resolve().parent.parent / "data"
+ 
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(prog="python -m lume", description="Torrefação Lume's books.")
+-    parser.add_argument("command", choices=["overdue", "reminders"])
++    parser.add_argument("command", choices=["overdue", "reminders", "discount"])
+     parser.add_argument("--today", type=date.fromisoformat, default=date.today(), help="YYYY-MM-DD")
+     parser.add_argument("--data", type=Path, default=DATA, help="folder with invoices.csv and cafes.csv")
+     args = parser.parse_args(argv)
+@@ -27,6 +28,8 @@ def main(argv: list[str] | None = None) -> int:
+ 
+     if args.command == "overdue":
+         sys.stdout.write(overdue_report(invoices, cafes, args.today))
++    elif args.command == "discount":
++        sys.stdout.write(discount_report(invoices, cafes, args.today.year))
+     else:
+         due = reminders_due(invoices, args.today)
+         if not due:
+diff --git a/lume/discount.py b/lume/discount.py
+new file mode 100644
+index 0000000..22f7bdb
+--- /dev/null
++++ b/lume/discount.py
+@@ -0,0 +1,55 @@
++"""The volume discount report: who would get the January discount on this year's orders, and what it would have saved them.
++
++For Rui, not for cafés, so it isn't signed.
++"""
++
++from dataclasses import dataclass
++from datetime import date
++
++from lume.invoicing import VOLUME_DISCOUNT_OVER_KG, VOLUME_DISCOUNT_PERCENT, kg, percent_of, subtotal
++from lume.money import fmt
++from lume.store import Cafe, Invoice
++
++
++@dataclass(frozen=True)
++class Qualifier:
++    cafe: str
++    kg: int
++    coffee: int  # cents, ex VAT, without delivery
++    saving: int  # cents
++
++
++def qualifiers(invoices: list[Invoice], year: int) -> list[Qualifier]:
++    """Cafés that bought more than VOLUME_DISCOUNT_OVER_KG in `year`, most kg first.
++
++    The discount is on the coffee, not delivery, and is worked out per invoice
++    (as it would be charged), then added up.
++    """
++    totals: dict[str, list[int]] = {}
++    for inv in invoices:
++        if inv.issued.year != year:
++            continue
++        t = totals.setdefault(inv.cafe, [0, 0, 0])
++        coffee = subtotal(inv.lines)
++        t[0] += kg(inv.lines)
++        t[1] += coffee
++        t[2] += percent_of(coffee, VOLUME_DISCOUNT_PERCENT)
++    rows = [Qualifier(cafe, k, c, s) for cafe, (k, c, s) in totals.items() if k > VOLUME_DISCOUNT_OVER_KG]
++    return sorted(rows, key=lambda q: (-q.kg, q.cafe))
++
++
++def discount_report(invoices: list[Invoice], cafes: dict[str, Cafe], year: int) -> str:
++    rows = qualifiers(invoices, year)
++    title = f"{VOLUME_DISCOUNT_PERCENT}% off over {VOLUME_DISCOUNT_OVER_KG} kg: {year}"
++    if not rows:
++        return f"{title}: nobody bought more than {VOLUME_DISCOUNT_OVER_KG} kg.\n"
++
++    header = f"{'Café':<18}{'kg':>6}{'Coffee':>14}{'Would save':>14}"
++    out = [title, "", header, "-" * len(header)]
++    for q in rows:
++        out.append(f"{cafes[q.cafe].name:<18}{q.kg:>6}{fmt(q.coffee):>14}{fmt(q.saving):>14}")
++    out.append("-" * len(header))
++    label = f"{len(rows)} café" + ("" if len(rows) == 1 else "s")
++    out.append(f"{label:<18}{sum(q.kg for q in rows):>6}"
++               f"{fmt(sum(q.coffee for q in rows)):>14}{fmt(sum(q.saving for q in rows)):>14}")
++    return "\n".join(out) + "\n"
+diff --git a/lume/invoicing.py b/lume/invoicing.py
+index 556b7b3..dc0b487 100644
+--- a/lume/invoicing.py
++++ b/lume/invoicing.py
+@@ -7,6 +7,8 @@ from lume.store import Invoice, Line
+ PAYMENT_DAYS = 14
+ FREE_DELIVERY_OVER = 3000  # cents, Porto only
+ DELIVERY_CHARGE = 600  # cents
++VOLUME_DISCOUNT_OVER_KG = 100  # from January 2027: more than this in a calendar year...
++VOLUME_DISCOUNT_PERCENT = 5  # ...gets this much off the coffee
+ 
+ 
+ def due_date(inv: Invoice) -> date:
+@@ -28,6 +30,15 @@ def subtotal(lines: tuple[Line, ...]) -> int:
+     return sum(line.kg * line.price_per_kg for line in lines)
+ 
+ 
++def kg(lines: tuple[Line, ...]) -> int:
++    return sum(line.kg for line in lines)
++
++
++def percent_of(cents: int, percent: int) -> int:
++    """Rounded half up, in integer cents."""
++    return (cents * percent + 50) // 100
++
++
+ def delivery_charge(lines: tuple[Line, ...], in_porto: bool) -> int:
+     if in_porto and subtotal(lines) > FREE_DELIVERY_OVER:
+         return 0
+diff --git a/tests/test_discount.py b/tests/test_discount.py
+new file mode 100644
+index 0000000..07abb08
+--- /dev/null
++++ b/tests/test_discount.py
+@@ -0,0 +1,38 @@
++from datetime import date
++
++from lume.discount import discount_report, qualifiers
++from lume.store import Invoice, Line
++
++
++def order(cafe, kg, price=2200, on=date(2026, 10, 7), delivery=0, number="LUM-2026-0001"):
++    lines = (Line(coffee="Casa", kg=kg, price_per_kg=price),)
++    return Invoice(number, on, cafe, lines, delivery, kg * price + delivery, None)
++
++
++def test_more_than_100_kg_qualifies_exactly_100_does_not():
++    rows = qualifiers([order("Café Ponte", 101), order("Mercado 23", 100)], 2026)
++    assert [q.cafe for q in rows] == ["Café Ponte"]
++
++
++def test_only_this_years_invoices_count():
++    invoices = [order("Café Ponte", 60, on=date(2025, 12, 30)), order("Café Ponte", 60, on=date(2026, 1, 6))]
++    assert qualifiers(invoices, 2026) == []
++
++
++def test_saving_is_on_coffee_not_delivery_rounded_half_up_per_invoice():
++    # 101 kg @ €0.11 = €11.11 -> 5% is 55.55c -> 56c; the €6 delivery isn't discounted
++    rows = qualifiers([order("Sal & Brasa", 101, price=11, delivery=600)], 2026)
++    assert rows[0].coffee == 1111
++    assert rows[0].saving == 56
++
++
++def test_report(cafes):
++    invoices = [order("Café Ponte", 60), order("Café Ponte", 50, number="LUM-2026-0002"), order("Mercado 23", 10)]
++    report = discount_report(invoices, cafes, 2026)
++    assert "Café Ponte           110     €2,420.00       €121.00" in report
++    assert "Mercado 23" not in report
++    assert "1 café " in report
++
++
++def test_report_when_nobody_qualifies(cafes):
++    assert "nobody" in discount_report([order("Café Ponte", 3)], cafes, 2026)

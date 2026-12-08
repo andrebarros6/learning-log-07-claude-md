@@ -1,0 +1,206 @@
+diff --git a/README.md b/README.md
+index 66537f6..6903e7c 100644
+--- a/README.md
++++ b/README.md
+@@ -12,6 +12,8 @@ Python 3.10 or newer. No dependencies outside the standard library.
+ python -m lume overdue                      # what's overdue today
+ python -m lume overdue --today 2026-11-20   # ...or on a given day
+ python -m lume reminders --today 2026-11-19 # the reminder emails due that day
++python -m lume sales                        # kg, spend and €/kg per café this year
++python -m lume sales --year 2026            # ...or for a given year
+ ```
+ 
+ The books are the two CSVs in `data/`: `invoices.csv` (one row per invoice) and `cafes.csv` (who we supply).
+diff --git a/lume/cli.py b/lume/cli.py
+index 77afc77..67c1969 100644
+--- a/lume/cli.py
++++ b/lume/cli.py
+@@ -1,4 +1,4 @@
+-"""python -m lume overdue | reminders [--today YYYY-MM-DD] [--data DIR]"""
++"""python -m lume overdue | reminders | sales [--today YYYY-MM-DD] [--year YYYY] [--data DIR]"""
+ 
+ import argparse
+ import io
+@@ -8,6 +8,7 @@ from pathlib import Path
+ 
+ from lume.reminders import reminder_email, reminders_due
+ from lume.report import overdue_report
++from lume.sales import sales_report
+ from lume.store import load_cafes, load_invoices
+ 
+ DATA = Path(__file__).resolve().parent.parent / "data"
+@@ -15,8 +16,9 @@ DATA = Path(__file__).resolve().parent.parent / "data"
+ 
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(prog="python -m lume", description="Torrefação Lume's books.")
+-    parser.add_argument("command", choices=["overdue", "reminders"])
++    parser.add_argument("command", choices=["overdue", "reminders", "sales"])
+     parser.add_argument("--today", type=date.fromisoformat, default=date.today(), help="YYYY-MM-DD")
++    parser.add_argument("--year", type=int, help="sales: the year to report (default: this year)")
+     parser.add_argument("--data", type=Path, default=DATA, help="folder with invoices.csv and cafes.csv")
+     args = parser.parse_args(argv)
+     if isinstance(sys.stdout, io.TextIOWrapper):
+@@ -27,6 +29,8 @@ def main(argv: list[str] | None = None) -> int:
+ 
+     if args.command == "overdue":
+         sys.stdout.write(overdue_report(invoices, cafes, args.today))
++    elif args.command == "sales":
++        sys.stdout.write(sales_report(invoices, cafes, args.year or args.today.year))
+     else:
+         due = reminders_due(invoices, args.today)
+         if not due:
+diff --git a/lume/sales.py b/lume/sales.py
+new file mode 100644
+index 0000000..84a1a1b
+--- /dev/null
++++ b/lume/sales.py
+@@ -0,0 +1,80 @@
++"""The sales report: kg and euros per café for the year, for planning the roast.
++
++Every invoice issued in the year counts, paid or not: the coffee was roasted and delivered either way.
++"Spent" is the invoice total (coffee plus delivery, ex VAT). The average per kg is coffee only,
++so the €6 delivery charge doesn't make a café outside Porto look like it pays more for its coffee.
++"""
++
++from dataclasses import dataclass
++from datetime import date
++
++from lume.invoicing import subtotal
++from lume.money import fmt
++from lume.store import Cafe, Invoice
++
++
++@dataclass(frozen=True)
++class Sales:
++    cafe: str
++    invoices: int
++    kg: int
++    coffee: int  # cents
++    delivery: int  # cents
++
++    @property
++    def spent(self) -> int:
++        return self.coffee + self.delivery
++
++    @property
++    def per_kg(self) -> int | None:
++        """Average coffee price per kg in cents, rounded half up. None if they bought nothing."""
++        if not self.kg:
++            return None
++        return (2 * self.coffee + self.kg) // (2 * self.kg)
++
++
++def sales_by_cafe(invoices: list[Invoice], cafes: dict[str, Cafe], year: int) -> list[Sales]:
++    """One row per café, most kg first. Cafés that bought nothing this year are kept, at the bottom."""
++    names = list(cafes) + sorted({inv.cafe for inv in invoices} - set(cafes))
++    rows = []
++    for name in names:
++        theirs = [inv for inv in invoices if inv.cafe == name and inv.issued.year == year]
++        rows.append(
++            Sales(
++                cafe=name,
++                invoices=len(theirs),
++                kg=sum(line.kg for inv in theirs for line in inv.lines),
++                coffee=sum(subtotal(inv.lines) for inv in theirs),
++                delivery=sum(inv.delivery for inv in theirs),
++            )
++        )
++    return sorted(rows, key=lambda r: (-r.kg, r.cafe))
++
++
++def sales_report(invoices: list[Invoice], cafes: dict[str, Cafe], year: int) -> str:
++    rows = sales_by_cafe(invoices, cafes, year)
++    header = f"{'Café':<18}{'Invoices':>9}{'kg':>7}{'Coffee':>12}{'Delivery':>10}{'Spent':>12}{'€/kg':>9}"
++    rule = "-" * len(header)
++    out = [f"Sales in {year}", "", header, rule]
++
++    def line(name: str, s: Sales) -> str:
++        per_kg = fmt(s.per_kg) if s.per_kg is not None else "-"
++        return (
++            f"{name:<18}{s.invoices:>9}{s.kg:>7}{fmt(s.coffee):>12}"
++            f"{fmt(s.delivery):>10}{fmt(s.spent):>12}{per_kg:>9}"
++        )
++
++    for s in rows:
++        out.append(line(s.cafe, s))
++    out.append(rule)
++    total = Sales(
++        cafe="All",
++        invoices=sum(s.invoices for s in rows),
++        kg=sum(s.kg for s in rows),
++        coffee=sum(s.coffee for s in rows),
++        delivery=sum(s.delivery for s in rows),
++    )
++    out.append(line("All", total))
++    out.append("")
++    out.append("Spent = coffee + delivery, ex VAT, paid or not. €/kg is coffee only.")
++    return "\n".join(out) + "\n"
+diff --git a/tests/test_sales.py b/tests/test_sales.py
+new file mode 100644
+index 0000000..e4b15ec
+--- /dev/null
++++ b/tests/test_sales.py
+@@ -0,0 +1,63 @@
++from datetime import date
++
++from lume.sales import Sales, sales_by_cafe, sales_report
++from lume.store import Invoice, Line
++
++
++def invoice(cafe, on, lines, delivery=0, paid_on=None, number="LUM-2026-0001"):
++    lines = tuple(Line(coffee, kg, price) for coffee, kg, price in lines)
++    return Invoice(
++        number=number,
++        issued=on,
++        cafe=cafe,
++        lines=lines,
++        delivery=delivery,
++        total=sum(l.kg * l.price_per_kg for l in lines) + delivery,
++        paid_on=paid_on,
++    )
++
++
++def test_totals_per_cafe_paid_or_not(cafes):
++    invoices = [
++        invoice("Café Ponte", date(2026, 9, 30), [("Casa", 6, 2100), ("Ribeira", 2, 2500)], paid_on=date(2026, 10, 27)),
++        invoice("Café Ponte", date(2026, 10, 7), [("Casa", 6, 2200), ("Ribeira", 2, 2600)]),  # unpaid still counts
++        invoice("Mercado 23", date(2026, 10, 7), [("Casa", 4, 2200)]),
++    ]
++    ponte, mercado = sales_by_cafe(invoices, cafes, 2026)
++    assert ponte == Sales("Café Ponte", invoices=2, kg=16, coffee=36000, delivery=0)
++    assert ponte.spent == 36000 and ponte.per_kg == 2250
++    assert mercado.kg == 4 and mercado.per_kg == 2200
++
++
++def test_delivery_is_spent_but_not_in_the_price_per_kg(cafes):
++    cafes = {**cafes, "Sal & Brasa": None}
++    sal, _, _ = sales_by_cafe([invoice("Sal & Brasa", date(2026, 10, 7), [("Casa", 5, 2200)], delivery=600)], cafes, 2026)
++    assert sal.spent == 11600
++    assert sal.per_kg == 2200
++
++
++def test_only_the_year_asked_for(cafes):
++    invoices = [
++        invoice("Café Ponte", date(2025, 12, 31), [("Casa", 10, 2000)]),
++        invoice("Café Ponte", date(2026, 1, 1), [("Casa", 3, 2100)]),
++    ]
++    ponte = sales_by_cafe(invoices, cafes, 2026)[0]
++    assert ponte.kg == 3 and ponte.invoices == 1
++
++
++def test_per_kg_rounds_half_up():
++    assert Sales("x", 1, kg=3, coffee=6500, delivery=0).per_kg == 2167  # 21.666...
++    assert Sales("x", 1, kg=2, coffee=4301, delivery=0).per_kg == 2151  # 21.505
++    assert Sales("x", 0, kg=0, coffee=0, delivery=0).per_kg is None
++
++
++def test_report(cafes):
++    invoices = [
++        invoice("Café Ponte", date(2026, 10, 7), [("Casa", 6, 2200), ("Ribeira", 2, 2600)]),
++        invoice("Café Ponte", date(2026, 10, 14), [("Casa", 7, 2200), ("Ribeira", 2, 2600)]),
++    ]
++    report = sales_report(invoices, cafes, 2026)
++    assert report.startswith("Sales in 2026\n")
++    assert "Café Ponte                2     17     €390.00     €0.00     €390.00   €22.94" in report
++    assert "Mercado 23                0      0       €0.00     €0.00       €0.00        -" in report
++    assert "All                       2     17     €390.00" in report
